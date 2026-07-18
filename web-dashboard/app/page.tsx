@@ -1,23 +1,15 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
-type SerialPortLike = {
-  open(options: { baudRate: number }): Promise<void>;
-  close(): Promise<void>;
-  readable: ReadableStream<Uint8Array> | null;
-};
-
-type SerialNavigator = Navigator & {
-  serial?: {
-    requestPort(): Promise<SerialPortLike>;
-  };
-};
-
-type Reading = {
-  value: number;
-  line: string;
+type MoistureRecord = {
+  raw: number;
   receivedAt: string;
+};
+
+type MoistureResponse = {
+  latest: MoistureRecord | null;
+  records: MoistureRecord[];
 };
 
 type MoistureStatus = {
@@ -26,16 +18,15 @@ type MoistureStatus = {
   className: "dry" | "optimum" | "wet" | "waiting";
 };
 
-const BAUD_RATE = 115200;
-const MAX_LOG_LINES = 30;
 const TOO_WET_MAX = 1699;
 const OPTIMUM_MAX = 2599;
+const POLL_INTERVAL_MS = 5000;
 
 function getMoistureStatus(value?: number): MoistureStatus {
   if (value === undefined) {
     return {
       label: "Waiting",
-      detail: "Connect the ESP32 to classify the soil moisture.",
+      detail: "Waiting for the ESP32 to post a moisture reading.",
       className: "waiting",
     };
   }
@@ -75,156 +66,87 @@ function getMoisturePercent(value?: number) {
   return Math.max(0, Math.min(100, Math.round(percentage)));
 }
 
+function formatTime(value?: string) {
+  if (!value) {
+    return "Never";
+  }
+
+  return new Date(value).toLocaleTimeString();
+}
+
 export default function Home() {
-  const [isConnected, setIsConnected] = useState(false);
-  const [isConnecting, setIsConnecting] = useState(false);
-  const [latestReading, setLatestReading] = useState<Reading | null>(null);
-  const [logLines, setLogLines] = useState<string[]>([]);
+  const [latestReading, setLatestReading] = useState<MoistureRecord | null>(
+    null,
+  );
+  const [records, setRecords] = useState<MoistureRecord[]>([]);
+  const [lastFetchedAt, setLastFetchedAt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [isFetching, setIsFetching] = useState(false);
 
-  const portRef = useRef<SerialPortLike | null>(null);
-  const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
-  const keepReadingRef = useRef(false);
+  const moistureStatus = getMoistureStatus(latestReading?.raw);
+  const moisturePercent = getMoisturePercent(latestReading?.raw);
 
-  const supportsSerial = useMemo(() => {
-    if (typeof navigator === "undefined") {
-      return false;
-    }
+  const fetchMoisture = useCallback(async () => {
+    setIsFetching(true);
 
-    return Boolean((navigator as SerialNavigator).serial);
-  }, []);
-  const moistureStatus = getMoistureStatus(latestReading?.value);
-  const moisturePercent = getMoisturePercent(latestReading?.value);
-
-  const appendLine = useCallback((line: string) => {
-    const trimmedLine = line.trim();
-
-    if (!trimmedLine) {
-      return;
-    }
-
-    setLogLines((currentLines) =>
-      [trimmedLine, ...currentLines].slice(0, MAX_LOG_LINES),
-    );
-
-    const match = trimmedLine.match(/Raw soil value:\s*(\d+)/i);
-
-    if (match) {
-      setLatestReading({
-        value: Number(match[1]),
-        line: trimmedLine,
-        receivedAt: new Date().toLocaleTimeString(),
+    try {
+      const response = await fetch("/api/moisture", {
+        cache: "no-store",
       });
-    }
-  }, []);
 
-  const disconnect = useCallback(async () => {
-    keepReadingRef.current = false;
-
-    try {
-      await readerRef.current?.cancel();
-    } catch {
-      // The reader may already be closed by the browser or unplugged device.
-    } finally {
-      readerRef.current?.releaseLock();
-      readerRef.current = null;
-    }
-
-    try {
-      await portRef.current?.close();
-    } catch {
-      // Closing an already-disconnected port can throw in some browsers.
-    } finally {
-      portRef.current = null;
-      setIsConnected(false);
-    }
-  }, []);
-
-  const connect = useCallback(async () => {
-    const serial = (navigator as SerialNavigator).serial;
-
-    if (!serial) {
-      setError("Web Serial is not available. Use Chrome or Edge on localhost.");
-      return;
-    }
-
-    setIsConnecting(true);
-    setError(null);
-    setLogLines([]);
-    setLatestReading(null);
-
-    try {
-      const port = await serial.requestPort();
-      await port.open({ baudRate: BAUD_RATE });
-
-      portRef.current = port;
-      keepReadingRef.current = true;
-      setIsConnected(true);
-
-      const decoder = new TextDecoder();
-      let pendingText = "";
-
-      while (port.readable && keepReadingRef.current) {
-        const reader = port.readable.getReader();
-        readerRef.current = reader;
-
-        try {
-          while (keepReadingRef.current) {
-            const { value, done } = await reader.read();
-
-            if (done) {
-              break;
-            }
-
-            pendingText += decoder.decode(value, { stream: true });
-            const lines = pendingText.split(/\r?\n/);
-            pendingText = lines.pop() ?? "";
-            lines.forEach(appendLine);
-          }
-        } finally {
-          reader.releaseLock();
-          readerRef.current = null;
-        }
+      if (!response.ok) {
+        throw new Error(`Moisture API returned ${response.status}`);
       }
+
+      const data = (await response.json()) as MoistureResponse;
+
+      setLatestReading(data.latest);
+      setRecords(data.records);
+      setLastFetchedAt(new Date().toISOString());
+      setError(null);
     } catch (caughtError) {
       const message =
         caughtError instanceof Error
           ? caughtError.message
-          : "Could not open the serial port.";
+          : "Could not fetch moisture data.";
 
-      if (keepReadingRef.current) {
-        setError(message);
-      }
-
-      await disconnect();
+      setError(message);
     } finally {
-      setIsConnecting(false);
+      setIsFetching(false);
     }
-  }, [appendLine, disconnect]);
+  }, []);
+
+  useEffect(() => {
+    void fetchMoisture();
+
+    const intervalId = window.setInterval(fetchMoisture, POLL_INTERVAL_MS);
+
+    return () => window.clearInterval(intervalId);
+  }, [fetchMoisture]);
 
   return (
     <main className="monitor-shell">
       <section className="monitor-panel" aria-labelledby="monitor-title">
         <div className="header-row">
           <div>
-            <p className="eyebrow">ESP32 serial monitor</p>
+            <p className="eyebrow">ESP32 cloud monitor</p>
             <h1 id="monitor-title">Soil moisture</h1>
           </div>
 
-          <div className={isConnected ? "status online" : "status"}>
+          <div className={error ? "status" : "status online"}>
             <span aria-hidden="true" />
-            {isConnected ? "Connected" : "Disconnected"}
+            {error ? "API error" : "Polling API"}
           </div>
         </div>
 
         <div className="reading-grid">
           <div className="reading-card primary">
             <span className="label">Raw soil value</span>
-            <strong>{latestReading?.value ?? "----"}</strong>
+            <strong>{latestReading?.raw ?? "----"}</strong>
             <span className="timestamp">
               {latestReading
-                ? `Updated ${latestReading.receivedAt}`
-              : "Waiting for ESP32 data"}
+                ? `ESP32 posted at ${formatTime(latestReading.receivedAt)}`
+                : "No ESP32 records cached yet"}
             </span>
           </div>
 
@@ -259,42 +181,36 @@ export default function Home() {
         <div className="actions">
           <button
             className="primary-button"
-            disabled={isConnecting || !supportsSerial || isConnected}
-            onClick={connect}
+            disabled={isFetching}
+            onClick={fetchMoisture}
             type="button"
           >
-            {isConnecting ? "Connecting..." : "Connect ESP32"}
+            {isFetching ? "Refreshing..." : "Refresh now"}
           </button>
 
-          <button
-            className="secondary-button"
-            disabled={!isConnected}
-            onClick={disconnect}
-            type="button"
-          >
-            Disconnect
-          </button>
+          <span className="poll-note">
+            Fetches cached records every {POLL_INTERVAL_MS / 1000} seconds.
+            Last fetch: {formatTime(lastFetchedAt ?? undefined)}
+          </span>
         </div>
-
-        {!supportsSerial && (
-          <p className="message error">
-            Web Serial requires Chrome or Edge. Run this app on localhost and
-            open it from that browser.
-          </p>
-        )}
 
         {error && <p className="message error">{error}</p>}
 
-        <section className="serial-log" aria-label="Serial output">
+        <section className="serial-log" aria-label="Cached readings">
           <div className="log-header">
-            <h2>Serial output</h2>
-            <span>{logLines.length} lines</span>
+            <h2>Latest cached records</h2>
+            <span>{records.length} / 10 records</span>
           </div>
 
           <pre>
-            {logLines.length > 0
-              ? logLines.join("\n")
-              : "Click Connect ESP32, choose the ESP32 COM port, then watch for Raw soil value: NNNN."}
+            {records.length > 0
+              ? records
+                  .map(
+                    (record) =>
+                      `${formatTime(record.receivedAt)}  Raw soil value: ${record.raw}`,
+                  )
+                  .join("\n")
+              : "Waiting for ESP32 POST requests to /api/moisture."}
           </pre>
         </section>
       </section>
