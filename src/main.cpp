@@ -18,8 +18,12 @@ constexpr unsigned long POST_INTERVAL_MS = 5000;
 #define WIFI_PASSWORD "YOUR_WIFI_PASSWORD"
 #endif
 
+#ifndef VERCEL_PROTECTION_BYPASS
+#define VERCEL_PROTECTION_BYPASS ""
+#endif
+
 const char *MOISTURE_API_URL =
-    "https://soil-moisture-sensor-3qb7st2jf-sahannimeshweerakoons-projects.vercel.app/api/moisture";
+    "https://soil-moisture-sensor.vercel.app/api/moisture";
 
 unsigned long lastPostTime = 0;
 
@@ -50,6 +54,10 @@ void postMoistureValue(int rawValue) {
   HTTPClient http;
   http.begin(client, MOISTURE_API_URL);
   http.addHeader("Content-Type", "application/json");
+
+  if (strlen(VERCEL_PROTECTION_BYPASS) > 0) {
+    http.addHeader("x-vercel-protection-bypass", VERCEL_PROTECTION_BYPASS);
+  }
 
   String payload = "{\"raw\":";
   payload += rawValue;
